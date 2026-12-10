@@ -129,6 +129,7 @@ public class PlayerService extends Service {
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
     private boolean focusHeld = false;
+    private boolean pausedByFocus = false; // v1.36: a focus pause owes a resume
     private volatile float duck = 1f;      // settled: 1, or DUCK while stepped back
     private float duckLive = 1f;           // eased toward duck by the ticker
     private static final float DUCK = 0.12f;
@@ -140,12 +141,30 @@ public class PlayerService extends Service {
         } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
             focusHeld = true;
             duck = 1f;
+            if (pausedByFocus) {
+                // the phone took the sound and has now given it
+                // back (Bluetooth renegotiation does this): resume
+                // on our own, no press needed (v1.36)
+                pausedByFocus = false;
+                if (handler != null) handler.post(() -> {
+                    AppState.status = "Resumed - the phone gave the sound back.";
+                    resumePlayer();
+                });
+            }
         } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
             focusHeld = false;
             duck = 1f;
-            if (handler != null) handler.post(this::pausePlayer);
+            if (handler != null) handler.post(() -> {
+                pausedByFocus = true;
+                AppState.status = "Paused - the phone took the sound for something else. It will resume when the phone gives it back.";
+                pausePlayer();
+            });
         }
     };
+
+    private int lastTickPos = -1;
+    private long lastAdvanceMs = 0;
+    private int stallSaves = 0;
 
     private final Runnable ticker = new Runnable() {
         @Override
@@ -168,6 +187,42 @@ public class PlayerService extends Service {
                     long now = System.currentTimeMillis();
                     if (playing && now - lastStateSaveMs >= 5000) {
                         savePlaybackState(positionMs, true);
+                    }
+                    // Watchdog: playing, prepared, nowhere near the
+                    // end - but the position has not moved in 3.5s.
+                    // The decoder has wedged. Restart this track at
+                    // the frozen spot instead of sitting silent.
+                    if (playing) {
+                        if (positionMs != lastTickPos) {
+                            lastTickPos = positionMs;
+                            lastAdvanceMs = now;
+                        } else if (lastAdvanceMs > 0
+                                && now - lastAdvanceMs > 3500
+                                && durationMs > 0
+                                && positionMs < durationMs - 1500) {
+                            if (stallSaves < 3) {
+                                stallSaves++;
+                                AppState.status = "Player stalled at "
+                                    + (positionMs / 1000) + "s - restarted"
+                                    + " the track from there.";
+                                pendingStartPositionMs = positionMs;
+                                pendingAutoplay = true;
+                                watchdogLoad = true;
+                                lastTickPos = -1;
+                                lastAdvanceMs = 0;
+                                load(queueIndex);
+                                return;
+                            } else {
+                                AppState.status = "Player kept stalling"
+                                    + " - skipped to the next track.";
+                                stallSaves = 0;
+                                step(1);
+                                return;
+                            }
+                        }
+                    } else {
+                        lastTickPos = -1;
+                        lastAdvanceMs = 0;
                     }
                 } catch (Exception ignored) {}
             }
@@ -196,7 +251,7 @@ public class PlayerService extends Service {
             session = new MediaSession(this, "VideoDownloader");
             session.setCallback(new MediaSession.Callback() {
                 @Override public void onPlay() { handler.post(PlayerService.this::resumePlayer); }
-                @Override public void onPause() { handler.post(PlayerService.this::pausePlayer); }
+                @Override public void onPause() { handler.post(() -> { pausedByFocus = false; AppState.status = "Paused by a button or device command."; pausePlayer(); }); }
                 @Override public void onSkipToNext() { handler.post(() -> step(1)); }
                 @Override public void onSkipToPrevious() { handler.post(() -> step(-1)); }
                 @Override public void onStop() { handler.post(PlayerService.this::stopPlayer); }
@@ -226,7 +281,7 @@ public class PlayerService extends Service {
                 break;
             }
             case ACTION_TOGGLE:
-                handler.post(() -> { if (playing) pausePlayer(); else resumePlayer(); });
+                handler.post(() -> { if (playing) { pausedByFocus = false; pausePlayer(); } else resumePlayer(); });
                 break;
             case ACTION_NEXT:
                 handler.post(() -> step(1));
@@ -257,6 +312,10 @@ public class PlayerService extends Service {
         if (self == null) return;
         self.handler.post(() -> {
             self.surface = s;
+            // Audio tracks have no picture to move. Touching the
+            // surface of an audio player when the screen sleeps can
+            // wedge it on some phones - so for audio, hands off.
+            if (!self.isVideo) return;
             MediaPlayer p = self.player;
             if (p != null) {
                 try { p.setSurface(s); } catch (Exception ignored) {}
@@ -268,11 +327,17 @@ public class PlayerService extends Service {
 
     /* ------------------------- playback ----------------------- */
 
+    private boolean watchdogLoad = false;
+
     private void load(int idx) {
         final int startPositionMs = pendingStartPositionMs;
         final boolean autoplay = pendingAutoplay;
         pendingStartPositionMs = 0;
         pendingAutoplay = true;
+        if (!watchdogLoad) stallSaves = 0;
+        watchdogLoad = false;
+        lastTickPos = -1;
+        lastAdvanceMs = 0;
         String name, src;
         synchronized (qNames) {
             if (qNames.isEmpty()) { stopPlayer(); return; }
@@ -303,7 +368,7 @@ public class PlayerService extends Service {
             .build());
         p.setOnPreparedListener(mp -> {
             prepared = true;
-            if (surface != null) {
+            if (surface != null && isVideo) {
                 try { mp.setSurface(surface); } catch (Exception ignored) {}
             }
             try { mp.setVolume(duckLive, duckLive); } catch (Exception ignored) {}
@@ -342,7 +407,7 @@ public class PlayerService extends Service {
         try {
             if (src.startsWith("u:")) p.setDataSource(this, Uri.parse(src.substring(2)));
             else p.setDataSource(src.substring(2));
-            if (surface != null) p.setSurface(surface);
+            if (surface != null && isVideo) p.setSurface(surface);
             p.prepareAsync();
             active = true;
             playing = false;
@@ -389,6 +454,7 @@ public class PlayerService extends Service {
     }
 
     private void resumePlayer() {
+        pausedByFocus = false;
         MediaPlayer p = player;
         if (p == null) return;
         ensureAudioFocus();
