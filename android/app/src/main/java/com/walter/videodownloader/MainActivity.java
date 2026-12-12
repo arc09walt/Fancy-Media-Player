@@ -27,6 +27,9 @@ import android.widget.ListView;
 import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.webkit.CookieManager;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -1429,6 +1432,15 @@ public class MainActivity extends Activity {
         LinearLayout mp3Row = new LinearLayout(this);
         mp3Row.setOrientation(LinearLayout.HORIZONTAL);
         mp3Row.setPadding(0, dp(10), 0, 0);
+        Button signInBtn = new Button(this);
+        boolean signedIn = Engine.hasYtCookies()
+            || getSharedPreferences("prefs", MODE_PRIVATE).getString("yt_cookies", "").contains("SAPISID");
+        signInBtn.setText(signedIn ? "YouTube: signed in" : "YouTube sign-in");
+        signInBtn.setTextSize(13.5f);
+        signInBtn.setTextColor(t.text);
+        signInBtn.setBackground(roundRect(t.card, dp(20)));
+        signInBtn.setOnClickListener(v -> showYouTubeSignIn(signInBtn));
+        mp3Row.addView(signInBtn);
         View spacer = new View(this);
         mp3Row.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
         LinearLayout mp3Pill = new LinearLayout(this);
@@ -1496,6 +1508,46 @@ public class MainActivity extends Activity {
         d.setOnDismissListener(x -> open[0] = false);
         d.show();
         tick[0].run();
+    }
+
+    // Sign-in door: YouTube sometimes flags the phone and demands
+    // sign-in to prove it is not a bot. Signing in here (a throwaway
+    // account is plenty) hands the downloader cookies that clear it.
+    private void showYouTubeSignIn(Button signInBtn) {
+        Theme t = theme();
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.addView(popupTitle("YouTube sign-in"));
+        TextView note = new TextView(this);
+        note.setText("Sign in once and the downloader carries the proof. A throwaway account works fine - it never posts anything.");
+        note.setTextColor(t.muted);
+        note.setTextSize(13.5f);
+        note.setPadding(0, 0, 0, dp(8));
+        body.addView(note);
+        WebView web = new WebView(this);
+        web.getSettings().setJavaScriptEnabled(true);
+        web.getSettings().setDomStorageEnabled(true);
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+        web.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(460)));
+        Dialog d = makePopup(body);
+        web.setWebViewClient(new WebViewClient() {
+            @Override public void onPageFinished(WebView view, String url) {
+                String cookies = CookieManager.getInstance().getCookie("https://www.youtube.com");
+                if (cookies != null && cookies.contains("SAPISID")) {
+                    getSharedPreferences("prefs", MODE_PRIVATE).edit()
+                        .putString("yt_cookies", cookies).apply();
+                    Engine.setYtCookies(cookies);
+                    signInBtn.setText("YouTube: signed in");
+                    AppState.status = "YouTube sign-in saved - retry the download.";
+                    d.dismiss();
+                }
+            }
+        });
+        body.addView(web);
+        d.show();
+        web.loadUrl("https://www.youtube.com/signin");
     }
 
     private void startDownload(EditText urlBox) {

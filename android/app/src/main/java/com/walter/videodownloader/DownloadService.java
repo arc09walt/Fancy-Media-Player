@@ -26,6 +26,7 @@ public class DownloadService extends Service {
         if (worker != null && worker.isAlive()) return START_NOT_STICKY;
         AppState.running = true;
         AppState.mp3Only = getSharedPreferences("prefs", MODE_PRIVATE).getBoolean("mp3", AppState.mp3Only);
+        Engine.setYtCookies(getSharedPreferences("prefs", MODE_PRIVATE).getString("yt_cookies", null));
         createChannel();
         startForeground(1, buildNotification("Starting...", -1));
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);

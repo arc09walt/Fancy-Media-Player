@@ -29,6 +29,13 @@ public class Engine {
         void onStatus(String msg, int percent);
     }
 
+    // YouTube sign-in cookies, captured by the app's sign-in door.
+    // When YouTube flags the phone and demands sign-in to prove it
+    // is not a bot, these ride on the web/TV clients and clear it.
+    private static volatile String ytCookies = null;
+    public static void setYtCookies(String cookies) { ytCookies = cookies; }
+    public static boolean hasYtCookies() { return ytCookies != null && ytCookies.contains("SAPISID"); }
+
     private static final String UA_DESKTOP =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
     private static final String UA_YT =
@@ -480,24 +487,42 @@ public class Engine {
 
     private static class YtClient {
         final String name, key, clientJson, ua, clientNum;
-        YtClient(String name, String key, String clientJson, String ua, String clientNum) {
+        final boolean cookies;
+        YtClient(String name, String key, String clientJson, String ua, String clientNum, boolean cookies) {
             this.name = name; this.key = key; this.clientJson = clientJson;
-            this.ua = ua; this.clientNum = clientNum;
+            this.ua = ua; this.clientNum = clientNum; this.cookies = cookies;
         }
     }
 
+    // Client identities refreshed 2026-12-11 against yt-dlp 2026.12.06.
+    // Order matters: the older ANDROID still returns direct stream
+    // URLs; newer clients answer SABR-only (no URLs) or bot-wall.
+    // Cookie-carrying web/TV doors stand behind them for flagged IPs.
     private static final YtClient[] YT_CLIENTS = {
         new YtClient("ANDROID", "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w",
             "\"clientName\":\"ANDROID\",\"clientVersion\":\"20.10.38\",\"deviceMake\":\"Google\","
             + "\"deviceModel\":\"Pixel 8\",\"androidSdkVersion\":34,\"osName\":\"Android\","
             + "\"osVersion\":\"14\",\"hl\":\"en\",\"gl\":\"US\"",
-            "com.google.android.youtube/20.10.38 (Linux; U; Android 14; Pixel 8) gzip", "3"),
-        new YtClient("WEB_EMBEDDED", "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
-            "\"clientName\":\"WEB_EMBEDDED_PLAYER\",\"clientVersion\":\"1.20240724.01.00\",\"hl\":\"en\",\"gl\":\"US\"",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36", "56"),
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 14; Pixel 8) gzip", "3", false),
+        new YtClient("IOS_PRODUCER", "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc",
+            "\"clientName\":\"IOS_PRODUCER\",\"clientVersion\":\"0.147.945\",\"deviceMake\":\"Apple\","
+            + "\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\","
+            + "\"hl\":\"en\",\"gl\":\"US\"",
+            "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", "92", false),
+        new YtClient("ANDROID_VR", "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w",
+            "\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.65.10\",\"deviceMake\":\"Oculus\","
+            + "\"deviceModel\":\"Quest 3\",\"androidSdkVersion\":32,\"osName\":\"Android\","
+            + "\"osVersion\":\"12L\",\"hl\":\"en\",\"gl\":\"US\"",
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", "28", false),
         new YtClient("TVHTML5", "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
-            "\"clientName\":\"TVHTML5\",\"clientVersion\":\"7.20240724.13.00\",\"hl\":\"en\",\"gl\":\"US\"",
-            "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version", "7"),
+            "\"clientName\":\"TVHTML5\",\"clientVersion\":\"7.20260707.07.00\",\"hl\":\"en\",\"gl\":\"US\"",
+            "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)", "7", true),
+        new YtClient("WEB_EMBEDDED", "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+            "\"clientName\":\"WEB_EMBEDDED_PLAYER\",\"clientVersion\":\"2.20260708.00.00\",\"hl\":\"en\",\"gl\":\"US\"",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)", "56", true),
+        new YtClient("MWEB", "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+            "\"clientName\":\"MWEB\",\"clientVersion\":\"2.20260708.05.00\",\"hl\":\"en\",\"gl\":\"US\"",
+            "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)", "2", true),
     };
 
     private static JSONObject ytPlayer(String id, YtClient cl) throws Exception {
@@ -522,6 +547,25 @@ public class Engine {
             if (q3 > q2 && q2 >= 0) ver = cl.clientJson.substring(q2 + 1, q3);
         }
         c.setRequestProperty("X-YouTube-Client-Version", ver);
+        if (cl.cookies && hasYtCookies()) {
+            c.setRequestProperty("Cookie", ytCookies);
+            c.setRequestProperty("Origin", "https://www.youtube.com");
+            String sapisid = null;
+            for (String part : ytCookies.split(";")) {
+                String p = part.trim();
+                if (p.startsWith("SAPISID=")) sapisid = p.substring(8);
+                if (p.startsWith("__Secure-3PAPISID=") && sapisid == null) sapisid = p.substring(17);
+            }
+            if (sapisid != null) {
+                long ts = System.currentTimeMillis() / 1000;
+                MessageDigest md = MessageDigest.getInstance("SHA-1");
+                byte[] dig = md.digest((ts + " " + sapisid + " https://www.youtube.com")
+                    .getBytes(StandardCharsets.UTF_8));
+                StringBuilder hex = new StringBuilder();
+                for (byte b : dig) hex.append(String.format("%02x", b));
+                c.setRequestProperty("Authorization", "SAPISIDHASH " + ts + "_" + hex);
+            }
+        }
         OutputStream os = c.getOutputStream();
         os.write(body.getBytes(StandardCharsets.UTF_8));
         os.close();
@@ -536,26 +580,29 @@ public class Engine {
 
     private static File downloadYouTube(String id, File outDir, Progress progress) throws Exception {
         progress.onStatus("Asking YouTube for the video...", -1);
-        String lastReason = null;
+        StringBuilder reasons = new StringBuilder();
+        boolean botWall = false;
         for (YtClient cl : YT_CLIENTS) {
             JSONObject root;
             try {
                 root = ytPlayer(id, cl);
-            } catch (Exception e) {
-                lastReason = e.getMessage();
+            } catch (Exception ex) {
+                reasons.append(cl.name).append(": ").append(ex.getMessage()).append(" | ");
                 continue;
             }
             JSONObject playability = root.optJSONObject("playabilityStatus");
             if (playability != null && !"OK".equals(playability.optString("status"))) {
-                lastReason = playability.optString("reason", "refused");
+                String reason = playability.optString("reason", "refused");
+                if (reason.toLowerCase().contains("bot") || reason.toLowerCase().contains("sign in")) botWall = true;
+                reasons.append(cl.name).append(": ").append(reason).append(" | ");
                 continue;
             }
             JSONObject details = root.optJSONObject("videoDetails");
             String title = details != null ? details.optString("title", "youtube-" + id) : "youtube-" + id;
             JSONObject streaming = root.optJSONObject("streamingData");
-            if (streaming == null) { lastReason = "no streams offered"; continue; }
-            String bestProgressive = null, bestVideoOnly = null;
-            long bestProgBitrate = -1, bestVideoBitrate = -1;
+            if (streaming == null) { reasons.append(cl.name).append(": no streams | "); continue; }
+            String bestProgressive = null, bestVideo = null, bestAudio = null;
+            long bestProgBitrate = -1, bestVideoBitrate = -1, bestAudioBitrate = -1;
             JSONArray formats = streaming.optJSONArray("formats");
             if (formats != null) {
                 for (int i = 0; i < formats.length(); i++) {
@@ -572,21 +619,47 @@ public class Engine {
                     JSONObject f = adaptive.getJSONObject(i);
                     String u = f.optString("url", "");
                     String mime = f.optString("mimeType", "");
-                    if (u.isEmpty() || !mime.startsWith("video/mp4")) continue;
+                    if (u.isEmpty()) continue;
                     long br2 = f.optLong("bitrate", 0);
-                    if (br2 > bestVideoBitrate) { bestVideoBitrate = br2; bestVideoOnly = u; }
+                    if (mime.startsWith("video/mp4") && mime.contains("avc1") && br2 > bestVideoBitrate) {
+                        bestVideoBitrate = br2; bestVideo = u;
+                    } else if (mime.startsWith("audio/mp4") && br2 > bestAudioBitrate) {
+                        bestAudioBitrate = br2; bestAudio = u;
+                    }
                 }
             }
+            String base = sanitize(title);
             if (bestProgressive != null) {
-                return downloadFile(bestProgressive, outDir, sanitize(title) + ".mp4", cl.ua, progress);
+                return downloadFile(bestProgressive, outDir, base + ".mp4", cl.ua, progress);
             }
-            if (bestVideoOnly != null) {
+            if (bestVideo != null && bestAudio != null) {
+                progress.onStatus("Picture and sound come separate - fetching both...", -1);
+                File vPart = downloadFile(bestVideo, outDir, base + ".picture.mp4", cl.ua, progress);
+                File aPart = downloadFile(bestAudio, outDir, base + ".sound.mp4", cl.ua, progress);
+                progress.onStatus("Joining picture and sound...", -1);
+                File joined = new File(outDir, base + ".mp4");
+                try {
+                    Mux.mux(vPart, aPart, joined);
+                    vPart.delete();
+                    aPart.delete();
+                    return joined;
+                } catch (Exception muxErr) {
+                    progress.onStatus("Join failed (" + muxErr.getMessage() + ") - keeping picture file.", -1);
+                    return vPart;
+                }
+            }
+            if (bestVideo != null) {
                 progress.onStatus("Only a picture-only stream was offered - downloading it (no sound track).", -1);
-                return downloadFile(bestVideoOnly, outDir, sanitize(title) + ".mp4", cl.ua, progress);
+                return downloadFile(bestVideo, outDir, base + ".mp4", cl.ua, progress);
             }
-            lastReason = "streams are locked (ciphered)";
+            reasons.append(cl.name).append(": streams locked (no direct URLs) | ");
         }
-        throw new Exception("YouTube refused this one: " + (lastReason != null ? lastReason : "unknown reason"));
+        String hint = botWall
+            ? (hasYtCookies()
+                ? " YouTube is flagging this connection even signed in - try again on Wi-Fi or later."
+                : " YouTube wants sign-in to prove this is not a bot - use the YouTube sign-in button in the download pop-up, then retry.")
+            : "";
+        throw new Exception("YouTube refused this one." + hint + " Doors tried: " + reasons);
     }
 
     // ---------- media dispatch ----------
